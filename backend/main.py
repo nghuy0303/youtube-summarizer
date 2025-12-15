@@ -467,18 +467,7 @@ async def summarize_text_block(text: str, source_label: str = "text", title_hint
 
     model_text = extract_text_from_responses_api(resp)
 
-    parsed = None
-    try:
-        parsed = json.loads(model_text)
-    except Exception:
-        m = re.search(r"\{[\s\S]*\}\s*$", model_text)
-        if m:
-            candidate = m.group(0)
-            try:
-                parsed = json.loads(candidate)
-            except Exception:
-                parsed = None
-
+    parsed, _err = _try_parse_json_object(model_text)
     if not isinstance(parsed, dict):
         parsed = {"overview": model_text}
 
@@ -534,6 +523,105 @@ def extract_text_from_responses_api(resp_json: dict) -> str:
     if "output_text" in resp_json:
         return resp_json["output_text"]
     return json.dumps(resp_json)
+
+
+def _strip_code_fences(text: str) -> str:
+    t = (text or "").strip()
+    if t.startswith("```"):
+        lines = t.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            return "\n".join(lines[1:-1]).strip()
+    return t
+
+
+def _extract_first_json_object(text: str) -> Optional[str]:
+    s = _strip_code_fences(text)
+    start = s.find("{")
+    if start < 0:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i in range(start, len(s)):
+        ch = s[i]
+
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+            continue
+
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[start : i + 1]
+
+    return None
+
+
+def _try_parse_json_object(text: str) -> tuple[Optional[dict], Optional[Exception]]:
+    s = _strip_code_fences(text)
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return parsed, None
+    except Exception as e:
+        last_err = e
+    else:
+        last_err = ValueError("Parsed JSON is not an object")
+
+    candidate = _extract_first_json_object(s)
+    if not candidate:
+        return None, last_err
+
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, ValueError("Extracted JSON is not an object")
+    except Exception as e:
+        return None, e
+
+
+async def _repair_json_with_openai(bad_json_text: str, language_hint: str) -> str:
+    trimmed = (bad_json_text or "").strip()
+    if len(trimmed) > 16000:
+        trimmed = trimmed[:16000]
+
+    system_prompt = (
+        "You are a JSON repair tool. "
+        "You will be given text that is intended to be a single JSON object, but it may be invalid or incomplete. "
+        "Return ONLY a corrected, valid JSON object (no markdown, no commentary). "
+        "The required top-level keys are: "
+        "type, title, channel, overview, tags, chapters, major_points, terminologies, mindmap, flashcards, quiz. "
+        "Use [] for arrays and {} for objects. Use double quotes for all strings/keys. "
+        "If a field is missing, use a sensible empty value (\"\" or []). "
+        "chapters must be an array of objects with keys: timestamp, title, summary. "
+        "terminologies must be an array of objects with keys: term, definition. "
+        "mindmap must be an object with keys: title, summary, children (array), and each child uses {title, summary, children}. "
+        "flashcards must be an array of objects (front/back or question/answer is acceptable, but keep it consistent). "
+        "quiz must be an array of objects with keys: question, choices (array of 4 strings), answer (string). "
+        "Keep the output language consistent with LANGUAGE_HINT."
+    )
+
+    user_payload = f"LANGUAGE_HINT: {language_hint}\n\nBROKEN_JSON:\n{trimmed}"
+    resp = await call_openai(
+        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_payload}],
+        temperature=0.0,
+        max_tokens=min(MAX_OUTPUT_TOKENS, 4000),
+    )
+    return extract_text_from_responses_api(resp)
 
 # --- /api/analyze endpoint (Finalized Source Handling) ---
 @app.post("/api/analyze")
@@ -639,19 +727,16 @@ async def analyze(req: AnalyzeRequest):
 
         model_text = extract_text_from_responses_api(resp)
 
-        parsed = None
-        try:
-            parsed = json.loads(model_text)
-        except Exception:
-            m = re.search(r"\{[\s\S]*\}\s*$", model_text)
-            if m:
-                candidate = m.group(0)
-                try:
-                    parsed = json.loads(candidate)
-                except Exception as e:
-                    return JSONResponse(status_code=500, content={"error": "model_json_parse_failed", "detail": str(e), "model_text": model_text[:4000]})
-            else:
-                return JSONResponse(status_code=500, content={"error": "no_json_in_model_response", "model_text": model_text[:4000]})
+        parsed, err = _try_parse_json_object(model_text)
+        if not isinstance(parsed, dict):
+            try:
+                repaired = await _repair_json_with_openai(model_text, language_hint=language_hint)
+            except Exception:
+                repaired = ""
+            parsed, _err2 = _try_parse_json_object(repaired)
+
+        if not isinstance(parsed, dict):
+            parsed = {"overview": model_text, "type": "other", "parse_error": str(err) if err else "unknown"}
 
         parsed.setdefault("title", meta.get("title"))
         parsed.setdefault("channel", meta.get("channel"))
